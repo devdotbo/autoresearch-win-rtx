@@ -9,6 +9,8 @@ import gc
 import json
 import os
 import platform
+import statistics
+import subprocess
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -19,8 +21,6 @@ os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.checkpoint import checkpoint as torch_checkpoint
-
 from prepare import (
     DATASET_CHOICES,
     EVAL_TOKENS,
@@ -30,6 +30,45 @@ from prepare import (
     evaluate_bpb,
     make_dataloader,
 )
+from torch.utils.checkpoint import checkpoint as torch_checkpoint
+
+
+def env_int(name, default):
+    return int(os.environ.get(name, str(default)))
+
+
+def env_float(name, default):
+    return float(os.environ.get(name, str(default)))
+
+
+def env_str(name, default):
+    return os.environ.get(name, default)
+
+
+def env_betas(name, default):
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    beta1, beta2 = raw.split(",")
+    return (float(beta1), float(beta2))
+
+
+def get_git_commit():
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        commit = result.stdout.strip()
+        if commit:
+            return commit
+    except Exception:
+        pass
+    return "unknown"
+
 
 # ---------------------------------------------------------------------------
 # Runtime configuration
@@ -262,7 +301,7 @@ def detect_runtime():
     props = torch.cuda.get_device_properties(0)
     gpu_name = torch.cuda.get_device_name()
     gpu_total_memory_bytes = int(props.total_memory)
-    gpu_vram_gb = gpu_total_memory_bytes / (1024 ** 3)
+    gpu_vram_gb = gpu_total_memory_bytes / (1024**3)
     gpu_cc = torch.cuda.get_device_capability()
     gpu_profile = _resolve_gpu_profile(gpu_name, gpu_cc, gpu_vram_gb, is_windows)
     warning = _compatibility_warning(gpu_name, gpu_cc, gpu_vram_gb)
@@ -364,7 +403,11 @@ class CausalSelfAttention(nn.Module):
         self.c_v = nn.Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
         self.c_proj = nn.Linear(self.n_embd, self.n_embd, bias=False)
         self.ve_gate_channels = 32
-        self.ve_gate = nn.Linear(self.ve_gate_channels, self.n_kv_head, bias=False) if has_ve(layer_idx, config.n_layer) else None
+        self.ve_gate = (
+            nn.Linear(self.ve_gate_channels, self.n_kv_head, bias=False)
+            if has_ve(layer_idx, config.n_layer)
+            else None
+        )
         self._mask_cache = {}
 
     def _get_sdpa_mask(self, seq_len, window_size, device):
@@ -390,7 +433,7 @@ class CausalSelfAttention(nn.Module):
 
         if ve is not None:
             ve = ve.view(B, T, self.n_kv_head, self.head_dim)
-            gate = 2 * torch.sigmoid(self.ve_gate(x[..., :self.ve_gate_channels]))
+            gate = 2 * torch.sigmoid(self.ve_gate(x[..., : self.ve_gate_channels]))
             v = v + gate.unsqueeze(-1) * ve
 
         cos, sin = cos_sin
@@ -446,21 +489,28 @@ class GPT(nn.Module):
         super().__init__()
         self.config = config
         self.window_sizes = self._compute_window_sizes(config)
-        self.transformer = nn.ModuleDict({
-            "wte": nn.Embedding(config.vocab_size, config.n_embd),
-            "h": nn.ModuleList([Block(config, i) for i in range(config.n_layer)]),
-        })
+        self.transformer = nn.ModuleDict(
+            {
+                "wte": nn.Embedding(config.vocab_size, config.n_embd),
+                "h": nn.ModuleList([Block(config, i) for i in range(config.n_layer)]),
+            }
+        )
         self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
         self.resid_lambdas = nn.Parameter(torch.ones(config.n_layer))
         self.x0_lambdas = nn.Parameter(torch.zeros(config.n_layer))
         head_dim = config.n_embd // config.n_head
         kv_dim = config.n_kv_head * head_dim
-        self.value_embeds = nn.ModuleDict({
-            str(i): nn.Embedding(config.vocab_size, kv_dim)
-            for i in range(config.n_layer) if has_ve(i, config.n_layer)
-        })
+        self.value_embeds = nn.ModuleDict(
+            {
+                str(i): nn.Embedding(config.vocab_size, kv_dim)
+                for i in range(config.n_layer)
+                if has_ve(i, config.n_layer)
+            }
+        )
         self.rotary_seq_len = config.sequence_len
-        cos, sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim, dtype=config.compute_dtype)
+        cos, sin = self._precompute_rotary_embeddings(
+            self.rotary_seq_len, head_dim, dtype=config.compute_dtype
+        )
         self.register_buffer("cos", cos, persistent=False)
         self.register_buffer("sin", sin, persistent=False)
 
@@ -469,7 +519,7 @@ class GPT(nn.Module):
         torch.nn.init.normal_(self.transformer.wte.weight, mean=0.0, std=1.0)
         torch.nn.init.normal_(self.lm_head.weight, mean=0.0, std=0.001)
         n_embd = self.config.n_embd
-        s = 3 ** 0.5 * n_embd ** -0.5
+        s = 3**0.5 * n_embd**-0.5
         for block in self.transformer.h:
             torch.nn.init.uniform_(block.attn.c_q.weight, -s, s)
             torch.nn.init.uniform_(block.attn.c_k.weight, -s, s)
@@ -495,7 +545,9 @@ class GPT(nn.Module):
         for ve in self.value_embeds.values():
             ve.to(dtype=embed_dtype)
 
-    def _precompute_rotary_embeddings(self, seq_len, head_dim, base=10000, device=None, dtype=torch.bfloat16):
+    def _precompute_rotary_embeddings(
+        self, seq_len, head_dim, base=10000, device=None, dtype=torch.bfloat16
+    ):
         if device is None:
             device = self.transformer.wte.weight.device
         channel_range = torch.arange(0, head_dim, 2, dtype=torch.float32, device=device)
@@ -556,8 +608,17 @@ class GPT(nn.Module):
             "total": total,
         }
 
-    def setup_optimizer(self, unembedding_lr=0.004, embedding_lr=0.2, matrix_lr=0.02,
-                        weight_decay=0.0, adam_betas=(0.8, 0.95), scalar_lr=0.5):
+    def setup_optimizer(
+        self,
+        unembedding_lr=0.004,
+        embedding_lr=0.2,
+        matrix_lr=0.02,
+        weight_decay=0.0,
+        adam_betas=(0.8, 0.95),
+        scalar_lr=0.5,
+        ns_steps=5,
+        beta2=0.95,
+    ):
         model_dim = self.config.n_embd
         matrix_params = list(self.transformer.h.parameters())
         value_embeds_params = list(self.value_embeds.parameters())
@@ -576,27 +637,62 @@ class GPT(nn.Module):
         dmodel_lr_scale = (model_dim / 768) ** -0.5
         print(f"Scaling AdamW LRs by 1/sqrt({model_dim}/768) = {dmodel_lr_scale:.6f}")
         param_groups = [
-            dict(kind="adamw", params=lm_head_params, lr=unembedding_lr * dmodel_lr_scale, betas=adam_betas, eps=1e-10, weight_decay=0.0),
-            dict(kind="adamw", params=embedding_params, lr=embedding_lr * dmodel_lr_scale, betas=adam_betas, eps=1e-10, weight_decay=0.0),
-            dict(kind="adamw", params=value_embeds_params, lr=embedding_lr * dmodel_lr_scale, betas=adam_betas, eps=1e-10, weight_decay=0.0),
-            dict(kind="adamw", params=resid_params, lr=scalar_lr * 0.01, betas=adam_betas, eps=1e-10, weight_decay=0.0),
-            dict(kind="adamw", params=x0_params, lr=scalar_lr, betas=(0.96, 0.95), eps=1e-10, weight_decay=0.0),
+            {
+                "kind": "adamw",
+                "params": lm_head_params,
+                "lr": unembedding_lr * dmodel_lr_scale,
+                "betas": adam_betas,
+                "eps": 1e-10,
+                "weight_decay": 0.0,
+            },
+            {
+                "kind": "adamw",
+                "params": embedding_params,
+                "lr": embedding_lr * dmodel_lr_scale,
+                "betas": adam_betas,
+                "eps": 1e-10,
+                "weight_decay": 0.0,
+            },
+            {
+                "kind": "adamw",
+                "params": value_embeds_params,
+                "lr": embedding_lr * dmodel_lr_scale,
+                "betas": adam_betas,
+                "eps": 1e-10,
+                "weight_decay": 0.0,
+            },
+            {
+                "kind": "adamw",
+                "params": resid_params,
+                "lr": scalar_lr * 0.01,
+                "betas": adam_betas,
+                "eps": 1e-10,
+                "weight_decay": 0.0,
+            },
+            {
+                "kind": "adamw",
+                "params": x0_params,
+                "lr": scalar_lr,
+                "betas": (0.96, 0.95),
+                "eps": 1e-10,
+                "weight_decay": 0.0,
+            },
         ]
         muon_group_chunk = 8
         for shape in sorted({p.shape for p in matrix_params}):
             group_params = [p for p in matrix_params if p.shape == shape]
             for ci in range(0, len(group_params), muon_group_chunk):
-                chunk = group_params[ci:ci + muon_group_chunk]
+                chunk = group_params[ci : ci + muon_group_chunk]
                 param_groups.append(
-                    dict(
-                        kind="muon",
-                        params=chunk,
-                        lr=matrix_lr,
-                        momentum=0.95,
-                        ns_steps=5,
-                        beta2=0.95,
-                        weight_decay=weight_decay,
-                    )
+                    {
+                        "kind": "muon",
+                        "params": chunk,
+                        "lr": matrix_lr,
+                        "momentum": 0.95,
+                        "ns_steps": ns_steps,
+                        "beta2": beta2,
+                        "weight_decay": weight_decay,
+                    }
                 )
         optimizer = MuonAdamW(param_groups)
         for group in optimizer.param_groups:
@@ -655,15 +751,25 @@ def adamw_step_fused(p, grad, exp_avg, exp_avg_sq, step_t, lr_t, beta1_t, beta2_
     g = grad.to(exp_avg.dtype)
     exp_avg.lerp_(g, 1 - beta1_t)
     exp_avg_sq.lerp_(g.square(), 1 - beta2_t)
-    bias1 = 1 - beta1_t ** step_t
-    bias2 = 1 - beta2_t ** step_t
+    bias1 = 1 - beta1_t**step_t
+    bias2 = 1 - beta2_t**step_t
     denom = (exp_avg_sq / bias2).sqrt() + eps_t
     step_size = lr_t / bias1
     p.add_((exp_avg / denom * (-step_size)).to(p.dtype))
 
 
-def muon_step_fused(stacked_grads, stacked_params, momentum_buffer, second_momentum_buffer,
-                    momentum_t, lr_t, wd_t, beta2_t, ns_steps, red_dim):
+def muon_step_fused(
+    stacked_grads,
+    stacked_params,
+    momentum_buffer,
+    second_momentum_buffer,
+    momentum_t,
+    lr_t,
+    wd_t,
+    beta2_t,
+    ns_steps,
+    red_dim,
+):
     momentum = momentum_t.to(stacked_grads.dtype)
     momentum_buffer.lerp_(stacked_grads, 1 - momentum)
     g = stacked_grads.lerp_(momentum_buffer, momentum)
@@ -759,7 +865,9 @@ class MuonAdamW(torch.optim.Optimizer):
         if "momentum_buffer" not in state:
             state["momentum_buffer"] = torch.zeros(num_params, *shape, dtype=dtype, device=device)
         if "second_momentum_buffer" not in state:
-            state_shape = (num_params, shape[-2], 1) if shape[-2] >= shape[-1] else (num_params, 1, shape[-1])
+            state_shape = (
+                (num_params, shape[-2], 1) if shape[-2] >= shape[-1] else (num_params, 1, shape[-1])
+            )
             state["second_momentum_buffer"] = torch.zeros(state_shape, dtype=dtype, device=device)
         red_dim = -1 if shape[-2] >= shape[-1] else -2
         stacked_grads = torch.stack([p.grad for p in params])
@@ -796,26 +904,33 @@ class MuonAdamW(torch.optim.Optimizer):
 # ---------------------------------------------------------------------------
 
 # Model architecture
-ASPECT_RATIO = 64         # model_dim = depth * ASPECT_RATIO
-HEAD_DIM = 128            # target head dimension for attention
-WINDOW_PATTERN = "SSSL"   # sliding window pattern: L=full, S=half context
+ASPECT_RATIO = env_int("AUTORESEARCH_ASPECT_RATIO", 64)  # model_dim = depth * ASPECT_RATIO
+HEAD_DIM = env_int("AUTORESEARCH_HEAD_DIM", 128)  # target head dimension for attention
+WINDOW_PATTERN = env_str(
+    "AUTORESEARCH_WINDOW_PATTERN", "SSSL"
+)  # sliding window pattern: L=full, S=half context
 
 # Optimization
-TOTAL_BATCH_SIZE = 2 ** 19
-EMBEDDING_LR = 0.6
-UNEMBEDDING_LR = 0.004
-MATRIX_LR = 0.04
-SCALAR_LR = 0.5
-WEIGHT_DECAY = 0.2
-ADAM_BETAS = (0.8, 0.95)
-WARMUP_RATIO = 0.0
-WARMDOWN_RATIO = 0.5
-FINAL_LR_FRAC = 0.0
+TOTAL_BATCH_SIZE = env_int("AUTORESEARCH_TOTAL_BATCH_SIZE", 2**19)
+EMBEDDING_LR = env_float("AUTORESEARCH_EMBEDDING_LR", 0.6)
+UNEMBEDDING_LR = env_float("AUTORESEARCH_UNEMBEDDING_LR", 0.004)
+MATRIX_LR = env_float("AUTORESEARCH_MATRIX_LR", 0.04)
+MUON_NS_STEPS = env_int("AUTORESEARCH_MUON_NS_STEPS", 5)
+MUON_BETA2 = env_float("AUTORESEARCH_MUON_BETA2", 0.95)
+SCALAR_LR = env_float("AUTORESEARCH_SCALAR_LR", 0.5)
+WEIGHT_DECAY = env_float("AUTORESEARCH_WEIGHT_DECAY", 0.2)
+ADAM_BETAS = env_betas("AUTORESEARCH_ADAM_BETAS", (0.8, 0.95))
+WARMUP_RATIO = env_float("AUTORESEARCH_WARMUP_RATIO", 0.0)
+WARMDOWN_RATIO = env_float("AUTORESEARCH_WARMDOWN_RATIO", 0.5)
+FINAL_LR_FRAC = env_float("AUTORESEARCH_FINAL_LR_FRAC", 0.0)
+MOMENTUM_SCHEDULE = "baseline"
+WEIGHT_DECAY_SCHEDULE = "linear"
 
 # Model size + memory defaults
-DEPTH = 8
-DEVICE_BATCH_SIZE = 16
-EVAL_BATCH_SIZE = 8
+DEPTH = env_int("AUTORESEARCH_DEPTH", 8)
+DEVICE_BATCH_SIZE = env_int("AUTORESEARCH_DEVICE_BATCH_SIZE", 16)
+EVAL_BATCH_SIZE = env_int("AUTORESEARCH_EVAL_BATCH_SIZE", 8)
+SEED = env_int("AUTORESEARCH_SEED", 42)
 
 
 def build_model_config(depth, vocab_size, runtime, use_activation_checkpointing=None):
@@ -891,8 +1006,8 @@ def _benchmark_train_candidate(runtime, tokenizer, vocab_size, train_batch_size,
     train_loader = None
     x = y = None
     try:
-        torch.manual_seed(42)
-        torch.cuda.manual_seed(42)
+        torch.manual_seed(SEED)
+        torch.cuda.manual_seed(SEED)
         with torch.device("meta"):
             model = GPT(config)
         model.to_empty(device=runtime.device)
@@ -904,6 +1019,8 @@ def _benchmark_train_candidate(runtime, tokenizer, vocab_size, train_batch_size,
             adam_betas=ADAM_BETAS,
             matrix_lr=MATRIX_LR,
             weight_decay=WEIGHT_DECAY,
+            ns_steps=MUON_NS_STEPS,
+            beta2=MUON_BETA2,
         )
         train_loader = make_dataloader(
             tokenizer,
@@ -1000,7 +1117,9 @@ def _autotune_train_candidate(runtime, tokenizer, vocab_size, train_candidates):
             print("  rejected (OOM, runtime error, or >90% VRAM use)")
             continue
         tok_per_sec, peak_memory = result
-        print(f"  accepted: tok/sec={tok_per_sec:,.0f}, peak_vram_mb={peak_memory / 1024 / 1024:.1f}")
+        print(
+            f"  accepted: tok/sec={tok_per_sec:,.0f}, peak_vram_mb={peak_memory / 1024 / 1024:.1f}"
+        )
         if tok_per_sec > best_tok_per_sec:
             best_tok_per_sec = tok_per_sec
             best_candidate = (train_batch_size, use_checkpointing)
@@ -1052,8 +1171,8 @@ def _configure_step_kernels(runtime):
 
 def _run_training_once(runtime, tokenizer, config, device_batch_size, smoke_test):
     t_start = time.time()
-    torch.manual_seed(42)
-    torch.cuda.manual_seed(42)
+    torch.manual_seed(SEED)
+    torch.cuda.manual_seed(SEED)
     torch.set_float32_matmul_precision("high")
 
     autocast_ctx = torch.amp.autocast(device_type=runtime.device_type, dtype=runtime.amp_dtype)
@@ -1074,6 +1193,8 @@ def _run_training_once(runtime, tokenizer, config, device_batch_size, smoke_test
 
     tokens_per_fwdbwd = device_batch_size * MAX_SEQ_LEN
     grad_accum_steps = TOTAL_BATCH_SIZE // tokens_per_fwdbwd
+    step_times = []
+    step_toksec = []
     optimizer = model.setup_optimizer(
         unembedding_lr=UNEMBEDDING_LR,
         embedding_lr=EMBEDDING_LR,
@@ -1081,6 +1202,8 @@ def _run_training_once(runtime, tokenizer, config, device_batch_size, smoke_test
         adam_betas=ADAM_BETAS,
         matrix_lr=MATRIX_LR,
         weight_decay=WEIGHT_DECAY,
+        ns_steps=MUON_NS_STEPS,
+        beta2=MUON_BETA2,
     )
     model = _maybe_compile(model, dynamic=False)
 
@@ -1149,14 +1272,16 @@ def _run_training_once(runtime, tokenizer, config, device_batch_size, smoke_test
         torch.cuda.synchronize()
         t1 = time.time()
         dt = t1 - t0
+        tok_per_sec = int(TOTAL_BATCH_SIZE / dt)
         if step > 10:
             total_training_time += dt
+            step_times.append(dt)
+            step_toksec.append(tok_per_sec)
 
         ema_beta = 0.9
         smooth_train_loss = ema_beta * smooth_train_loss + (1 - ema_beta) * train_loss_f
         debiased_smooth_loss = smooth_train_loss / (1 - ema_beta ** (step + 1))
         pct_done = 100 * progress
-        tok_per_sec = int(TOTAL_BATCH_SIZE / dt)
         if runtime.gpu_peak_flops:
             mfu = 100 * num_flops_per_token * TOTAL_BATCH_SIZE / dt / runtime.gpu_peak_flops
             mfu_text = f"{mfu:.1f}%"
@@ -1165,7 +1290,7 @@ def _run_training_once(runtime, tokenizer, config, device_batch_size, smoke_test
         remaining = max(0, target_training_seconds - total_training_time)
         print(
             f"\rstep {step:05d} ({pct_done:.1f}%) | loss: {debiased_smooth_loss:.6f} | "
-            f"lrm: {lrm:.2f} | dt: {dt*1000:.0f}ms | tok/sec: {tok_per_sec:,} | "
+            f"lrm: {lrm:.2f} | dt: {dt * 1000:.0f}ms | tok/sec: {tok_per_sec:,} | "
             f"mfu: {mfu_text} | epoch: {epoch} | remaining: {remaining:.0f}s    ",
             end="",
             flush=True,
@@ -1193,6 +1318,9 @@ def _run_training_once(runtime, tokenizer, config, device_batch_size, smoke_test
         "num_flops_per_token": num_flops_per_token,
         "total_training_time": total_training_time,
         "step": step,
+        "step_times": step_times,
+        "step_toksec": step_toksec,
+        "grad_accum_steps": grad_accum_steps,
         "t_start": t_start,
         "t_start_training": t_start_training,
     }
@@ -1200,7 +1328,9 @@ def _run_training_once(runtime, tokenizer, config, device_batch_size, smoke_test
 
 def _save_pre_eval_checkpoint(model):
     try:
-        state_dict = model._orig_mod.state_dict() if hasattr(model, "_orig_mod") else model.state_dict()
+        state_dict = (
+            model._orig_mod.state_dict() if hasattr(model, "_orig_mod") else model.state_dict()
+        )
         torch.save(state_dict, "checkpoint_pre_eval.pt")
         print("Saved checkpoint_pre_eval.pt")
     except Exception as exc:  # pragma: no cover
@@ -1214,10 +1344,91 @@ def _restore_gc_after_attempt():
     gc.collect()
 
 
+def _write_jsonl_record(path, record, mode="a"):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open(mode, encoding="utf-8") as f:
+        f.write(json.dumps(record) + "\n")
+
+
+def _parse_changed_knobs_env():
+    raw = os.environ.get("AUTORESEARCH_CHANGED_KNOBS")
+    if raw is None or not raw.strip():
+        return {}
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        print(f"Warning: could not parse AUTORESEARCH_CHANGED_KNOBS ({exc}); using {{}}.")
+        return {}
+    if not isinstance(value, dict):
+        print("Warning: AUTORESEARCH_CHANGED_KNOBS must decode to a JSON object; using {}.")
+        return {}
+    return value
+
+
+def _write_experiment_outputs(record, runtime):
+    experiment_tag = os.environ.get("AUTORESEARCH_EXPERIMENT_TAG")
+    if not experiment_tag:
+        return
+
+    run_dir = Path("runs") / experiment_tag
+    seed_path = run_dir / f"seed_{record['seed']:03d}.jsonl"
+    _write_jsonl_record(seed_path, record, mode="w")
+
+    seed_records = []
+    for candidate in sorted(run_dir.glob("seed_*.jsonl")):
+        try:
+            lines = [
+                line for line in candidate.read_text(encoding="utf-8").splitlines() if line.strip()
+            ]
+            if not lines:
+                continue
+            seed_records.append(json.loads(lines[-1]))
+        except Exception as exc:
+            print(f"Warning: could not read {candidate} ({exc}); skipping.")
+
+    if not seed_records:
+        seed_records = [record]
+
+    commits = {str(seed_record.get("commit", "unknown")) for seed_record in seed_records}
+    if len(commits) > 1:
+        print(
+            "Warning: experiment seeds span multiple commits; manifest will use the current commit."
+        )
+    val_bpbs = [
+        float(seed_record["val_bpb"]) for seed_record in seed_records if "val_bpb" in seed_record
+    ]
+    seeds = sorted(
+        {int(seed_record["seed"]) for seed_record in seed_records if "seed" in seed_record}
+    )
+    mean_val_bpb = statistics.mean(val_bpbs) if val_bpbs else float(record["val_bpb"])
+    std_val_bpb = statistics.stdev(val_bpbs) if len(val_bpbs) > 1 else 0.0
+    manifest = {
+        "experiment_tag": experiment_tag,
+        "seeds": seeds,
+        "base_commit": record["commit"],
+        "changed_knobs": _parse_changed_knobs_env(),
+        "machine": runtime.gpu_name,
+        "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "baseline_tag": os.environ.get("AUTORESEARCH_BASELINE_TAG", experiment_tag),
+        "mean_val_bpb": round(mean_val_bpb, 6),
+        "std_val_bpb": round(std_val_bpb, 6),
+    }
+    manifest_path = run_dir / "manifest.json"
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    print(f"Experiment seed record written to {seed_path}")
+    print(f"Experiment manifest written to {manifest_path}")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Autoresearch training script")
-    parser.add_argument("--smoke-test", action="store_true", help="Run a short train/eval pass for validation.")
-    parser.add_argument("--dataset", choices=DATASET_CHOICES, default=None, help="Optional dataset override.")
+    parser.add_argument(
+        "--smoke-test", action="store_true", help="Run a short train/eval pass for validation."
+    )
+    parser.add_argument(
+        "--dataset", choices=DATASET_CHOICES, default=None, help="Optional dataset override."
+    )
     args = parser.parse_args()
 
     runtime = detect_runtime()
@@ -1225,7 +1436,9 @@ def main():
     print(f"GPU VRAM: {runtime.gpu_vram_gb:.1f} GB")
     print(f"GPU CC: {runtime.gpu_cc[0]}.{runtime.gpu_cc[1]}")
     print(f"GPU profile: {runtime.gpu_profile.name}")
-    print(f"Consumer matrix support: {'yes' if runtime.gpu_profile.is_supported_consumer else 'compatibility path'}")
+    print(
+        f"Consumer matrix support: {'yes' if runtime.gpu_profile.is_supported_consumer else 'compatibility path'}"
+    )
     print(f"TF32: {'enabled' if runtime.tf32_enabled else 'disabled'}")
     print(f"AMP dtype: {runtime.amp_dtype}")
 
@@ -1238,7 +1451,9 @@ def main():
     _configure_step_kernels(runtime)
 
     train_candidates = _build_train_candidates(runtime)
-    autotuned_candidate = _autotune_train_candidate(runtime, tokenizer, vocab_size, train_candidates)
+    autotuned_candidate = _autotune_train_candidate(
+        runtime, tokenizer, vocab_size, train_candidates
+    )
     train_candidates = _prioritize_autotuned_candidate(train_candidates, autotuned_candidate)
 
     print(f"Attention backend: {runtime.attention_backend}")
@@ -1292,10 +1507,14 @@ def main():
     _save_pre_eval_checkpoint(model)
     model.eval()
 
-    eval_tokens = max(MAX_SEQ_LEN * chosen_train_batch * 2, 8192) if args.smoke_test else EVAL_TOKENS
+    eval_tokens = (
+        max(MAX_SEQ_LEN * chosen_train_batch * 2, 8192) if args.smoke_test else EVAL_TOKENS
+    )
     val_bpb = None
     chosen_eval_batch = None
-    initial_eval_batch = min(chosen_train_batch, runtime.gpu_profile.eval_batch_cap)
+    initial_eval_batch = min(
+        chosen_train_batch, runtime.gpu_profile.eval_batch_cap, EVAL_BATCH_SIZE
+    )
     eval_candidates = _build_eval_batch_candidates(chosen_train_batch, initial_eval_batch)
     for eval_batch_size in eval_candidates:
         try:
@@ -1322,23 +1541,79 @@ def main():
 
     t_end = time.time()
     step = result["step"]
+    step_times = result["step_times"]
+    step_toksec = result["step_toksec"]
     total_training_time = result["total_training_time"]
     num_flops_per_token = result["num_flops_per_token"]
     num_params = result["num_params"]
-    steady_state_steps = max(step - 10, 0)
-    if runtime.gpu_peak_flops and total_training_time > 0 and steady_state_steps > 0:
+    timed_steps = len(step_times)
+    if runtime.gpu_peak_flops and total_training_time > 0 and timed_steps > 0:
         steady_state_mfu = (
             100
             * num_flops_per_token
             * TOTAL_BATCH_SIZE
-            * steady_state_steps
+            * timed_steps
             / total_training_time
             / runtime.gpu_peak_flops
         )
     else:
         steady_state_mfu = None
     peak_vram_mb = torch.cuda.max_memory_allocated() / 1024 / 1024
-    total_tokens = step * TOTAL_BATCH_SIZE
+    total_tokens = timed_steps * TOTAL_BATCH_SIZE
+    data_load_seconds = round(result["t_start_training"] - result["t_start"], 1)
+    compile_seconds = 0.0
+    avg_toksec = round(statistics.mean(step_toksec)) if step_toksec else 0
+    median_toksec = round(statistics.median(step_toksec)) if step_toksec else 0
+    avg_step_ms = round(statistics.mean(step_times) * 1000, 1) if step_times else 0.0
+    median_step_ms = round(statistics.median(step_times) * 1000, 1) if step_times else 0.0
+    optimizer_name = "muon"
+    amp_dtype_name = str(runtime.amp_dtype).replace("torch.", "")
+    record = {
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "commit": get_git_commit(),
+        "seed": SEED,
+        "optimizer": optimizer_name,
+        "runtime": "cuda",
+        "torch_version": torch.__version__,
+        "cuda_version": torch.version.cuda,
+        "gpu_name": runtime.gpu_name,
+        "gpu_vram_gb": round(runtime.gpu_vram_gb, 1),
+        "gpu_cc": list(runtime.gpu_cc),
+        "amp_dtype": amp_dtype_name,
+        "activation_checkpointing": bool(chosen_checkpointing),
+        "depth": DEPTH,
+        "aspect_ratio": ASPECT_RATIO,
+        "head_dim": HEAD_DIM,
+        "window_pattern": WINDOW_PATTERN,
+        "num_params_M": round(num_params / 1e6, 1),
+        "matrix_lr": MATRIX_LR,
+        "effective_matrix_lr": MATRIX_LR,
+        "weight_decay": WEIGHT_DECAY,
+        "weight_decay_schedule": WEIGHT_DECAY_SCHEDULE,
+        "adam_betas": list(ADAM_BETAS),
+        "momentum_schedule": MOMENTUM_SCHEDULE,
+        "total_batch_size": TOTAL_BATCH_SIZE,
+        "dmodel_lr_scale": round((config.n_embd / 768) ** -0.5, 6),
+        "matrix_lr_uses_dmodel_scale": False,
+        "val_bpb": round(val_bpb, 6),
+        "num_steps": step,
+        "timed_steps": timed_steps,
+        "total_tokens_M": round(total_tokens / 1e6, 1),
+        "data_load_seconds": data_load_seconds,
+        "compile_seconds": compile_seconds,
+        "training_seconds": round(total_training_time, 1),
+        "total_seconds": round(t_end - result["t_start"], 1),
+        "peak_vram_mb": round(peak_vram_mb, 1),
+        "avg_tok_sec": avg_toksec,
+        "median_tok_sec": median_toksec,
+        "avg_step_ms": avg_step_ms,
+        "median_step_ms": median_step_ms,
+        "train_batch_size": chosen_train_batch,
+        "eval_batch_size": chosen_eval_batch,
+        "mfu_percent": round(steady_state_mfu, 2) if steady_state_mfu is not None else None,
+        "dataset": tokenizer.dataset,
+    }
+    jsonl_path = os.environ.get("AUTORESEARCH_BENCH_LOG", "autoresearch_bench.jsonl")
 
     print("---")
     print(f"val_bpb:          {val_bpb:.6f}")
@@ -1351,14 +1626,27 @@ def main():
         print(f"mfu_percent:      {steady_state_mfu:.2f}")
     print(f"total_tokens_M:   {total_tokens / 1e6:.1f}")
     print(f"num_steps:        {step}")
+    print(f"timed_steps:      {timed_steps}")
     print(f"num_params_M:     {num_params / 1e6:.1f}")
     print(f"depth:            {DEPTH}")
+    print(f"seed:             {SEED}")
+    print(f"optimizer:        {optimizer_name}")
+    print(f"data_load_sec:    {data_load_seconds}")
+    print(f"compile_sec:      {compile_seconds}")
+    print(f"avg_tok_sec:      {avg_toksec}")
+    print(f"median_tok_sec:   {median_toksec}")
+    print(f"avg_step_ms:      {avg_step_ms}")
+    print(f"median_step_ms:   {median_step_ms}")
     print(f"dataset:          {tokenizer.dataset}")
     print(f"train_batch_size: {chosen_train_batch}")
     print(f"eval_batch_size:  {chosen_eval_batch}")
     print(f"activation_checkpointing: {'enabled' if chosen_checkpointing else 'disabled'}")
     if args.smoke_test:
         print("smoke_test:       true")
+    _write_jsonl_record(jsonl_path, record)
+    print(f"Result appended to {jsonl_path}")
+    print("JSON:" + json.dumps(record))
+    _write_experiment_outputs(record, runtime)
     return 0
 
 
